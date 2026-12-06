@@ -62,7 +62,7 @@ wf_train_years: 3
 wf_test_years: 1
 min_train_trades: 15
 n_placebo: 20
-bt_trade_all_signals: false # true = backtest every trend signal, ignoring the EV filter (tests the raw signal)
+bt_trade_all_signals: true # true = backtest every trend signal, ignoring the EV filter (tests the raw signal)
 
 # ---------------- Website ----------------
 chart_years: 3              # years of price history shown on charts
