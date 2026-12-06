@@ -9,9 +9,9 @@ start_date: "2012-01-01"
 end_date: ""                # blank = today
 
 # ---------------- Account & risk ----------------
-account_size: 5000
-max_risk_pct: 2.0           # max loss per trade, % of account
-max_portfolio_risk_pct: 10.0
+account_size: 300
+max_risk_pct: 17          # max loss per trade, % of account
+max_portfolio_risk_pct: 10.35
 kelly_fraction: 0.25        # fraction of full Kelly
 allow_fractional_contracts: true   # backtest only; live sizing is whole contracts
 
