@@ -1,0 +1,47 @@
+name: Update signals
+
+on:
+  schedule:
+    # 19:45 UTC Mon-Fri = 2:45 PM New York in winter, 3:45 PM in summer:
+    # always during market hours, so option quotes are live.
+    # GitHub often starts scheduled jobs 5-30 minutes late.
+    - cron: "45 19 * * 1-5"
+  workflow_dispatch: {}      # adds a "Run workflow" button on the Actions tab
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-signals
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install packages
+        run: pip install -r requirements.txt
+
+      - name: Run signal engine
+        run: python run_signals.py
+
+      - name: Commit new data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/data
+          if git diff --staged --quiet; then
+            echo "No changes"
+          else
+            git commit -m "Update signals $(date -u +%Y-%m-%d)"
+            git pull --rebase
+            git push
+          fi

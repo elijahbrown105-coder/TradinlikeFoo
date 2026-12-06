@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Options Signal Generator</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js" charset="utf-8"></script>
+</head>
+<body>
+<header class="top">
+  <div class="top-inner">
+    <div class="title-row">
+      <h1>Options Signal Generator</h1>
+      <span class="updated" id="updated">Loading…</span>
+      <button class="theme-btn" id="themeBtn" title="Toggle light/dark">◐ Theme</button>
+    </div>
+    <nav class="tabs" id="tabs">
+      <a href="#signals" data-tab="signals">Today's signals</a>
+      <a href="#charts" data-tab="charts">Charts</a>
+      <a href="#backtest" data-tab="backtest">Backtest</a>
+      <a href="#history" data-tab="history">History</a>
+      <a href="#about" data-tab="about">About &amp; limits</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <div id="banners"></div>
+
+  <!-- ================= SIGNALS ================= -->
+  <section class="tab" id="tab-signals">
+    <div class="kpis" id="kpis"></div>
+    <h2>Ranked trade ideas <span class="sub">sorted by model EV per $ of max loss</span></h2>
+    <div class="cards" id="cards"></div>
+    <h2>Market context <span class="sub">every ticker, including those with no trade</span></h2>
+    <div class="table-wrap"><table id="contextTable"></table></div>
+    <p class="muted small">Score is in standard deviations: positive = uptrend stronger than usual, negative = downtrend. Skew = 25-delta put IV − call IV (vol points). Term ratio above 1 = near-dated IV higher than far-dated (often an upcoming event). IV rank is from the historical IV <em>proxy</em>.</p>
+  </section>
+
+  <!-- ================= CHARTS ================= -->
+  <section class="tab" id="tab-charts">
+    <div class="seg" id="tickerSeg"></div>
+    <div class="panel">
+      <div class="ph"><b id="priceTitle">Price</b><span class="muted small">close with EMAs · ▲ call / ▼ put entries from the out-of-sample backtest · shaded = trending regime</span></div>
+      <div class="legend"><span><i style="background:var(--text-primary)"></i>Close</span><span><i style="height:0;border-top:2px solid var(--text-secondary)"></i>EMA 20</span><span><i style="height:0;border-top:2px dashed var(--text-secondary)"></i>EMA 50</span><span><i style="height:0;border-top:2px dotted var(--text-secondary)"></i>EMA 200</span><span><i class="mk up"></i>Call entry</span><span><i class="mk dn"></i>Put entry</span></div>
+      <div class="chart" id="priceChart" style="height:380px"></div>
+    </div>
+    <div class="grid2" style="margin-top:12px">
+      <div class="panel" style="margin-top:0">
+        <div class="ph"><b>Regime</b><span class="muted small">ADX and R²×100. Trending when both clear their thresholds.</span></div>
+        <div class="legend"><span><i style="background:var(--series-1)"></i>ADX</span><span><i style="background:var(--series-2)"></i>R² × 100</span></div>
+        <div class="chart" id="regimeChart" style="height:220px"></div>
+      </div>
+      <div class="panel" style="margin-top:0">
+        <div class="ph"><b>Composite trend score</b><span class="muted small">dashed lines = live entry threshold</span></div>
+        <div class="chart" id="scoreChart" style="height:240px"></div>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="ph"><b>IV rank (proxy)</b><span class="muted small">0 = cheapest IV of the past year, 100 = most expensive. Long options are skipped above the max.</span></div>
+      <div class="chart" id="ivChart" style="height:180px"></div>
+    </div>
+  </section>
+
+  <!-- ================= BACKTEST ================= -->
+  <section class="tab" id="tab-backtest">
+    <div class="kpis" id="btKpis"></div>
+    <h2>Honesty flags <span class="sub">read these before the equity curve</span></h2>
+    <ul class="flags" id="flags"></ul>
+    <h2>Out-of-sample equity <span class="sub">walk-forward, synthetic option prices</span></h2>
+    <div class="panel">
+      <div class="legend"><span><i style="background:var(--series-1)"></i>Strategy</span><span><i style="background:var(--series-2)"></i>Buy &amp; hold (equal-weight)</span><span><i style="background:var(--series-3)"></i>Cash (T-bills)</span></div>
+      <div class="chart" id="equityChart" style="height:340px"></div>
+    </div>
+    <div class="grid2" style="margin-top:12px">
+      <div class="panel" style="margin-top:0">
+        <div class="ph"><b>Drawdown</b><span class="muted small">% below previous peak</span></div>
+        <div class="legend"><span><i style="background:var(--series-1)"></i>Strategy</span><span><i style="background:var(--series-2)"></i>Buy &amp; hold</span></div>
+        <div class="chart" id="ddChart" style="height:220px"></div>
+      </div>
+      <div class="panel" style="margin-top:0">
+        <div class="ph"><b>Placebo test</b><span class="muted small">mean trade return: random call/put picks vs. the strategy</span></div>
+        <div class="chart" id="placeboChart" style="height:236px"></div>
+      </div>
+    </div>
+    <h2>Metrics</h2>
+    <div class="table-wrap"><table id="metricsTable"></table></div>
+    <h2>Walk-forward folds <span class="sub">settings chosen on train, frozen for test</span></h2>
+    <div class="table-wrap"><table id="foldsTable"></table></div>
+    <h2>Out-of-sample trades <span class="sub" id="tradeCount"></span></h2>
+    <div class="seg"><select id="tradeFilter"></select></div>
+    <div class="table-wrap" style="max-height:480px"><table id="tradesTable"></table></div>
+  </section>
+
+  <!-- ================= HISTORY ================= -->
+  <section class="tab" id="tab-history">
+    <h2>Past daily signals <span class="sub">one snapshot per trading day, newest first</span></h2>
+    <div class="table-wrap" style="max-height:640px"><table id="historyTable"></table></div>
+    <p class="muted small">Saved by each scheduled run. Use it to paper-trade: compare what the model said with what actually happened.</p>
+  </section>
+
+  <!-- ================= ABOUT ================= -->
+  <section class="tab" id="tab-about">
+    <div class="prose">
+      <h2>What this is</h2>
+      <p>A research dashboard. Every weekday a GitHub Actions job downloads prices and option chains from Yahoo Finance, scores each ticker's trend, prices candidate long calls/puts with Black-Scholes, ranks them by model expected value, and re-runs a walk-forward backtest. <b>It is not financial advice.</b></p>
+      <h2>How a signal is made</h2>
+      <ol>
+        <li><b>Trend score:</b> EMA 20/50/200 slopes and crossovers, ADX direction, and a rolling regression slope × R², each turned into a 1-year z-score and averaged.</li>
+        <li><b>Regime filter:</b> trade only when ADX and R² both say the market is trending.</li>
+        <li><b>Vol filter:</b> skip when IV rank (proxy) is above the max, so you aren't buying expensive options. Calls are skipped when VIX futures are inverted.</li>
+        <li><b>EV model:</b> price at exit is lognormal, using a realized-vol forecast and a drift tilt measured from history and shrunk. Entry at the ask, exit at the bid, commissions included.</li>
+        <li><b>Sizing:</b> fractional Kelly, capped by the per-trade risk limit, in whole contracts.</li>
+      </ol>
+      <h2>Limitations, honestly</h2>
+      <ul>
+        <li><b>The backtest uses synthetic option prices.</b> Free data has no option history, so past prices come from Black-Scholes and an IV proxy: a CBOE vol index where one exists, otherwise realized vol × the market's IV/RV ratio. There's no skew and no earnings IV crush.</li>
+        <li><b>Long options start with a disadvantage.</b> IV is usually above the vol that follows. Without a real directional edge, EV is negative. The "no-edge EV" figure shows how much each idea depends on the trend signal.</li>
+        <li><b>Hand-picked tickers flatter the backtest.</b> Famous winners (NVDA, TSLA) make any bullish system look good in hindsight.</li>
+        <li><b>Quotes are from Yahoo:</b> delayed, sometimes stale, and the scraper can break. The run happens shortly before the close, so the latest daily bar is intraday.</li>
+        <li><b>Small samples.</b> Trust the placebo test and the deflated Sharpe more than the equity curve.</li>
+        <li>A small account's per-trade risk limit often can't buy a single contract. The card says so when that happens.</li>
+      </ul>
+      <h2>Current settings</h2>
+      <div class="table-wrap"><table id="settingsTable"></table></div>
+    </div>
+  </section>
+
+  <footer id="footer"></footer>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
