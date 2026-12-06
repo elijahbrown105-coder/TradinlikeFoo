@@ -38,7 +38,10 @@ import yaml, pathlib
 ROOT = pathlib.Path(__file__).resolve().parent
 with open(os.environ.get("SIGNAL_CONFIG", ROOT / "config.yaml")) as fh:
     _cfg = yaml.safe_load(fh)
-globals().update({k.upper(): v for k, v in _cfg.items()})
+# defaults for settings added after the first release, so an older config.yaml keeps working
+_defaults = {"strategy": "spread", "short_delta": 0.20, "short_delta_min": 0.10, "short_delta_max": 0.30,
+             "combo_fill": 0.5, "bt_trade_all_signals": False, "bt_max_spread": 0.15}
+globals().update({k.upper(): v for k, v in {**_defaults, **(_cfg or {})}.items()})
 
 def display(x):
     print(x.to_string() if hasattr(x, "to_string") else x)
@@ -267,17 +270,32 @@ def strike_for_delta(S, T, sigma, cp, abs_delta, r=RISK_FREE):
     d1 = norm.ppf(abs_delta) if cp == 1 else norm.ppf(1 - abs_delta)
     return S * np.exp(-(d1 * sigma * np.sqrt(T) - (r + 0.5 * sigma ** 2) * T))
 
+def strike_inc(S):
+    return 0.5 if S < 25 else (1.0 if S < 1000 else 5.0)
+
 def round_strike(K, S):
-    inc = 0.5 if S < 25 else (1.0 if S < 1000 else 5.0)
+    inc = strike_inc(S)
     return round(K / inc) * inc
 
-def exit_fill(mid, half_spread=HALF_SPREAD):
-    """What you'd receive selling at the bid (minus slippage)."""
-    return np.maximum(mid - np.maximum(half_spread * mid, MIN_SPREAD / 2) - SLIP * mid, 0.0)
+SLIP_CAP = 0.02   # $ per share: slippage is a % of mid but at most 2 cents per leg
 
-def entry_fill(mid, half_spread=HALF_SPREAD):
+def _friction(mid, half_spread):
+    """Half the bid-ask spread + slippage, per share.
+    half_spread=None → MODELED (backtest/stale quotes): BT_SPREAD_PCT of mid, between MIN_SPREAD and
+    BT_MAX_SPREAD in dollars. A number → REAL quote (fraction of mid), not capped."""
+    if half_spread is None:
+        hs = np.clip(HALF_SPREAD * mid, MIN_SPREAD / 2, BT_MAX_SPREAD / 2)
+    else:
+        hs = np.maximum(half_spread * mid, MIN_SPREAD / 2)
+    return hs + np.minimum(SLIP * mid, SLIP_CAP)
+
+def exit_fill(mid, half_spread=None):
+    """What you'd receive selling at the bid (minus slippage)."""
+    return np.maximum(mid - _friction(mid, half_spread), 0.0)
+
+def entry_fill(mid, half_spread=None):
     """What you'd pay buying at the ask (plus slippage)."""
-    return mid + np.maximum(half_spread * mid, MIN_SPREAD / 2) + SLIP * mid
+    return mid + _friction(mid, half_spread)
 
 # Integration grid: standard-normal shocks z with probability weights W
 Z = np.linspace(-6, 6, 1201)
@@ -290,14 +308,69 @@ def expected_logret(sigma_fc, h_days, score, beta):
     tilt = DRIFT_SHRINK * beta * np.nan_to_num(score) * sigma_fc * np.sqrt(h)
     return (RISK_FREE - 0.5 * sigma_fc ** 2) * h + tilt
 
-def evaluate_long_option(S, K, T, cp, iv, sigma_fc, mu_log, entry_cost,
-                         h_days=H, half_spread=HALF_SPREAD):
-    """Per-share P&L distribution of buying now and selling after h_days. Returns EV, PoP, Kelly."""
+# A position is a list of legs: dict(K=strike, cp=+1 call/-1 put, qty=+1 bought/-1 sold, iv=..., hs=half-spread)
+def legs_mid(S, legs, T):
+    return sum(l["qty"] * bs_price(S, l["K"], T, RISK_FREE, l["iv"], l["cp"]) for l in legs)
+
+def _combo(mid_total, natural_total, n_legs):
+    """Multi-leg orders go in as one combo order and usually fill between the mid and the 'natural' price
+    (paying every leg's full bid-ask). COMBO_FILL = share of that natural cost you actually pay."""
+    return natural_total if n_legs == 1 else mid_total + COMBO_FILL * (natural_total - mid_total)
+
+def legs_entry_cost(S, legs, T):
+    """Net debit to open: pay the ask on bought legs, receive the bid on sold legs (combo-adjusted)."""
+    nat = mid_tot = 0.0
+    for l in legs:
+        mid = bs_price(S, l["K"], T, RISK_FREE, l["iv"], l["cp"])
+        hs = l.get("hs")
+        nat = nat + (entry_fill(mid, hs) if l["qty"] > 0 else -exit_fill(mid, hs))
+        mid_tot = mid_tot + l["qty"] * mid
+    return _combo(mid_tot, nat, len(legs))
+
+def legs_exit_value(S, legs, T):
+    """Net credit to close: sell bought legs at the bid, buy back sold legs at the ask (never below 0:
+    a worthless spread is simply left to expire)."""
+    nat = mid_tot = 0.0
+    for l in legs:
+        mid = bs_price(S, l["K"], T, RISK_FREE, l["iv"], l["cp"])
+        hs = l.get("hs")
+        nat = nat + (exit_fill(mid, hs) if l["qty"] > 0 else -entry_fill(mid, hs))
+        mid_tot = mid_tot + l["qty"] * mid
+    return np.maximum(_combo(mid_tot, nat, len(legs)), 0.0)
+
+def with_iv(legs, iv):
+    return [{**l, "iv": iv} for l in legs]
+
+def build_legs(S, T, iv, d):
+    """Backtest contract choice: long leg at TARGET_DELTA, short leg (spreads) at SHORT_DELTA."""
+    K1 = round_strike(strike_for_delta(S, T, iv, d, TARGET_DELTA), S)
+    legs = [dict(K=K1, cp=d, qty=1, iv=iv)]
+    if STRATEGY == "spread":
+        inc = strike_inc(S)
+        K2 = round_strike(strike_for_delta(S, T, iv, d, SHORT_DELTA), S)
+        if d * (K2 - K1) < inc:
+            K2 = K1 + d * inc
+        # widest spread (up to the SHORT_DELTA strike) whose cost fits the per-trade risk budget,
+        # narrowing to one strike apart if needed. Vectorized over all candidate short strikes.
+        budget = ACCOUNT_SIZE * MAX_RISK_PCT / 100
+        n = max(int(round(abs(K2 - K1) / inc)), 1)
+        Ks = K1 + d * inc * np.arange(1, n + 1)
+        mid_l = float(bs_price(S, K1, T, RISK_FREE, iv, d)); mid_s = bs_price(S, Ks, T, RISK_FREE, iv, d)
+        cost = _combo(mid_l - mid_s, float(entry_fill(mid_l)) - exit_fill(mid_s), 2) * 100 + 4 * COMMISSION
+        fits = np.where(cost <= budget)[0]
+        K2 = float(Ks[fits[-1]] if len(fits) else Ks[0])
+        legs.append(dict(K=K2, cp=d, qty=-1, iv=iv))
+    return legs
+
+def evaluate_position(S, legs, T, sigma_fc, mu_log, entry_cost, h_days=H):
+    """Per-share P&L distribution of opening the position now and closing after h_days.
+    Returns EV, probability of profit, max loss, best-case profit, Kelly fraction."""
     h = h_days / 252
     ST = S * np.exp(mu_log + sigma_fc * np.sqrt(h) * Z)
-    V = bs_price(ST, K, max(T - h, 1 / 365), RISK_FREE, iv, cp)       # IV assumed unchanged
-    pnl = exit_fill(V, half_spread) - entry_cost - 2 * COMMISSION / 100
-    max_loss = entry_cost + 2 * COMMISSION / 100
+    V = legs_exit_value(ST, legs, max(T - h, 1 / 365))                # each leg's IV assumed unchanged
+    comm = 2 * len(legs) * COMMISSION / 100                           # every leg, opened and closed
+    pnl = V - entry_cost - comm
+    max_loss = entry_cost + comm
     R = pnl / max_loss
     ev = float(W @ pnl)
     kelly = 0.0
@@ -306,6 +379,9 @@ def evaluate_long_option(S, K, T, cp, iv, sigma_fc, mu_log, entry_cost,
         kelly = float(F_GRID[np.argmax(growth)]) if growth.max() > 0 else 0.0
     return {"ev": ev, "pop": float(W[pnl > 0].sum()), "max_loss": max_loss,
             "ev_pct": ev / max_loss, "kelly": kelly}
+
+def evaluate_long_option(S, K, T, cp, iv, sigma_fc, mu_log, entry_cost, h_days=H, half_spread=None):
+    return evaluate_position(S, [dict(K=K, cp=cp, qty=1, iv=iv, hs=half_spread)], T, sigma_fc, mu_log, entry_cost, h_days)
 
 # ---- sanity checks: these should all pass before trusting anything downstream ----
 _S, _K, _T, _v = 100.0, 105.0, 0.25, 0.30
@@ -316,8 +392,12 @@ _Kd = strike_for_delta(_S, _T, _v, -1, 0.30)
 assert abs(bs_greeks(_S, _Kd, _T, RISK_FREE, _v, -1)["delta"] + 0.30) < 1e-8, "delta-strike failed"
 _e = evaluate_long_option(_S, 100.0, 45 / 365, 1, 0.20, 0.20, (RISK_FREE - 0.02) * 20 / 252,
                           float(bs_price(_S, 100.0, 45 / 365, RISK_FREE, 0.20, 1)), half_spread=0.0)
+_sp = [dict(K=100.0, cp=1, qty=1, iv=0.25), dict(K=105.0, cp=1, qty=-1, iv=0.25)]
+_sc = float(legs_entry_cost(100.0, _sp, 45 / 365)); _lc = float(entry_fill(bs_price(100.0, 100.0, 45 / 365, RISK_FREE, 0.25, 1)))
+assert 0 < _sc < _lc and _sc < 5.0, "spread should cost less than the long call and less than its width"
+assert float(legs_exit_value(200.0, _sp, 1e-9)) <= 5.0 + 1e-9, "spread value must be capped at its width"
 _exit_costs = 2 * COMMISSION / 100 + MIN_SPREAD / 2 + SLIP * _e["max_loss"]
-print(f"✓ Black-Scholes, IV solver, delta→strike checks passed.\n"
+print(f"✓ Black-Scholes, IV solver, delta→strike and spread checks passed. 100/105 call spread costs ${_sc*100:.0f} vs ${_lc*100:.0f} for the call alone.\n"
       f"  Fair-priced ATM call bought at mid with no edge: EV = {_e['ev']:+.3f}/share, "
       f"≈ −(commissions + exit spread + slippage) ≈ {-_exit_costs:+.3f}. Without an edge, costs are all you get.")
 
@@ -354,19 +434,22 @@ def simulate_ticker(t, f, thr, beta, start, end, rng=None):
 
     for i in range(i0, i1 + 1):
         if pending_entry is not None:                          # --- fill entry at today's close
-            d, K, expiry, info = pending_entry
+            d, legs, expiry, info = pending_entry
             T = (expiry - idx[i]).days / 365
-            mid = float(bs_price(close[i], K, T, RISK_FREE, iv[i], d))
-            cost = float(entry_fill(mid))
-            pos = dict(ticker=t, dir=d, K=K, expiry=expiry, entry_i=i, entry_date=idx[i],
-                       S_entry=close[i], iv_entry=iv[i], entry_mid=mid, entry_cost=cost,
-                       path=[(idx[i], float(exit_fill(mid)))], **info)
+            lg = with_iv(legs, iv[i])
+            mid = float(legs_mid(close[i], lg, T))
+            cost = float(legs_entry_cost(close[i], lg, T))
+            pos = dict(ticker=t, dir=d, legs=legs, K=legs[0]["K"],
+                       K2=legs[1]["K"] if len(legs) > 1 else np.nan, n_legs=len(legs),
+                       structure="spread" if len(legs) > 1 else "single", expiry=expiry, entry_i=i,
+                       entry_date=idx[i], S_entry=close[i], iv_entry=iv[i], entry_mid=mid, entry_cost=cost,
+                       path=[(idx[i], float(legs_exit_value(close[i], lg, T)))], **info)
             pending_entry = None
             continue
 
         if pos is not None:                                    # --- mark the open position
             T = (pos["expiry"] - idx[i]).days / 365
-            liq = float(exit_fill(bs_price(close[i], pos["K"], T, RISK_FREE, iv[i], pos["dir"])))
+            liq = float(legs_exit_value(close[i], with_iv(pos["legs"], iv[i]), T))
             pos["path"].append((idx[i], liq))
             reason = pending_exit
             if reason is None:
@@ -383,13 +466,15 @@ def simulate_ticker(t, f, thr, beta, start, end, rng=None):
                 if i == i1 and reason is None:
                     reason = "window_end"
             if reason:                                         # --- close the trade at today's mark
-                pnl_sh = liq - pos["entry_cost"] - 2 * COMMISSION / 100
+                n = pos["n_legs"]
+                pnl_sh = liq - pos["entry_cost"] - 2 * n * COMMISSION / 100
                 path = pd.Series(dict(pos.pop("path")))
-                cum = path * 100 - pos["entry_cost"] * 100 - COMMISSION    # $ P&L per contract
-                cum.iloc[-1] -= COMMISSION
+                pos.pop("legs")
+                cum = path * 100 - pos["entry_cost"] * 100 - n * COMMISSION    # $ P&L per contract/spread
+                cum.iloc[-1] -= n * COMMISSION
                 trades.append({**pos, "exit_date": idx[i], "exit_value": liq, "reason": reason,
                                "days": i - pos["entry_i"], "pnl_per_contract": pnl_sh * 100,
-                               "ret": pnl_sh / (pos["entry_cost"] + 2 * COMMISSION / 100),
+                               "ret": pnl_sh / (pos["entry_cost"] + 2 * n * COMMISSION / 100),
                                "cum_pnl": cum})
                 pos, pending_exit = None, None
             continue
@@ -401,17 +486,19 @@ def simulate_ticker(t, f, thr, beta, start, end, rng=None):
         if rng is not None:
             d = int(rng.choice([-1, 1]))
         T = TARGET_DTE / 365
-        K = round_strike(strike_for_delta(close[i], T, iv[i], d, TARGET_DELTA), close[i])
-        mid = float(bs_price(close[i], K, T, RISK_FREE, iv[i], d))
+        legs = build_legs(close[i], T, iv[i], d)
+        mid = float(legs_mid(close[i], legs, T))
         if mid < 0.05:
             continue
         mu = expected_logret(vol[i], H, sc[i], beta)
-        ev = evaluate_long_option(close[i], K, T, d, iv[i], vol[i], mu, float(entry_fill(mid)))
-        if rng is None and ev["ev"] <= 0:
+        ev = evaluate_position(close[i], legs, T, vol[i], mu, float(legs_entry_cost(close[i], legs, T)))
+        if rng is None and ev["ev"] <= 0 and not BT_TRADE_ALL_SIGNALS:
             continue
-        pending_entry = (d, K, idx[i] + pd.Timedelta(days=TARGET_DTE),
+        pending_entry = (d, legs, idx[i] + pd.Timedelta(days=TARGET_DTE),
                          {"signal_date": idx[i], "score": sc[i], "model_ev_pct": ev["ev_pct"],
-                          "model_pop": ev["pop"], "kelly": max(ev["kelly"], 0.05 if rng is not None else 0)})
+                          "model_pop": ev["pop"],
+                          "kelly": max(ev["kelly"], 0.05 if rng is not None else 0) if not BT_TRADE_ALL_SIGNALS
+                                   else 1 / KELLY_FRACTION})          # trade-all mode: size by risk budget only
     return trades
 
 def simulate_all(thr, beta, start, end, rng=None):
@@ -489,7 +576,7 @@ def run_portfolio(trades, fractional=ALLOW_FRACTIONAL_CONTRACTS):
         open_pos = [p for p in open_pos if p["tr"]["exit_date"] > d]
         day_pnl += (equity - sum(p["n"] * p["cost_c"] for p in open_pos)) * RISK_FREE / 252  # idle cash earns T-bill rate
         for tr in by_entry.get(d, []):
-            cost_c = tr["entry_cost"] * 100 + 2 * COMMISSION
+            cost_c = tr["entry_cost"] * 100 + 2 * tr["n_legs"] * COMMISSION
             risk_budget = equity * MAX_RISK_PCT / 100
             kelly_budget = KELLY_FRACTION * tr["kelly"] * equity
             room = equity * MAX_PORTFOLIO_RISK_PCT / 100 - sum(p["n"] * p["cost_c"] for p in open_pos)
@@ -592,7 +679,9 @@ if len(equity) > 20:
         print(" •", fl)
 else:
     metrics_df, bh, cash = pd.DataFrame(), pd.Series(dtype=float), pd.Series(dtype=float)
-    print("No OOS trades were generated. Try lower SCORE_THRESHOLDS, a lower ADX_TREND/R2_TREND, a higher IV_RANK_MAX, or DRIFT_SHRINK > 0.")
+    print("No OOS trades were generated. The model found no trades with positive EV after costs. That's a real result: "
+          "the measured trend edge is too small for these costs. To test the raw signal anyway, set "
+          "BT_TRADE_ALL_SIGNALS = True. Or try lower SCORE_THRESHOLDS or a lower ADX_TREND/R2_TREND.")
 
 # ============================ Live signals ============================
 # Re-estimate β and threshold on the most recent training window, using the same procedure as each fold
@@ -714,14 +803,60 @@ for t in TICKER_LIST:
     sig_fc = float(last["ewma_vol"])
     mu = expected_logret(sig_fc, H, last["score"], live_beta)
     mu0 = expected_logret(sig_fc, H, 0.0, 0.0)                     # same model with NO directional edge
+
+    def _leg(r, qty):
+        live = r["quote"] == "live"
+        hs = (r["ask"] - r["bid"]) / 2 / r["mid"] if live else None
+        slip = min(SLIP * r["mid"], SLIP_CAP)
+        buy = (r["ask"] + slip) if live else float(entry_fill(r["mid"]))     # what you pay
+        sell = (r["bid"] - slip) if live else float(exit_fill(r["mid"]))     # what you receive
+        return dict(K=r["strike"], cp=d, qty=qty, iv=r["iv_used"], hs=hs), (buy if qty > 0 else -sell)
+
+    # short-leg pool for spreads: same side, further OTM, a bit looser on % spread (cheap options)
+    shorts = ch[(ch["cp"] == d) & ch["dte"].between(DTE_MIN, DTE_MAX)
+                & ch["delta"].abs().between(SHORT_DELTA_MIN, DELTA_MAX) & ch["iv_used"].between(0.01, 3)
+                & (ch["openInterest"] >= MIN_OPEN_INTEREST)]
+    shorts = shorts[(shorts["quote"] == "live") & (shorts["spread_pct"] <= 2 * MAX_SPREAD_PCT)] if not ALLOW_STALE_QUOTES else shorts
+    longs = c.iloc[(c["delta"].abs() - TARGET_DELTA).abs().argsort()].groupby("expiry").head(10)
     evs = []
-    for _, r in c.iterrows():
-        hs = (r["ask"] - r["bid"]) / 2 / r["mid"] if r["quote"] == "live" else HALF_SPREAD
-        cost = (r["ask"] + SLIP * r["mid"]) if r["quote"] == "live" else float(entry_fill(r["mid"]))
-        e = evaluate_long_option(S, r["strike"], r["T"], d, r["iv_used"], sig_fc, mu, cost, half_spread=hs)
-        e0 = evaluate_long_option(S, r["strike"], r["T"], d, r["iv_used"], sig_fc, mu0, cost, half_spread=hs)
-        evs.append({**e, "entry_cost": cost, "ev_no_edge": e0["ev"]})
-    c = pd.concat([c.reset_index(drop=True), pd.DataFrame(evs)], axis=1)
+    for _, r in longs.iterrows():
+        L, costL = _leg(r, +1)
+        combos = [(None, 0.0)]
+        if STRATEGY == "spread":
+            sh = shorts[(shorts["expiry"] == r["expiry"]) & (d * (shorts["strike"] - r["strike"]) > 0)]
+            sh = sh[sh["delta"].abs() < abs(r["delta"])]
+            near = sh.iloc[(sh["strike"] - r["strike"]).abs().argsort()].head(5)           # narrow = cheap
+            target = sh.iloc[(sh["delta"].abs() - SHORT_DELTA).abs().argsort()].head(3)   # near SHORT_DELTA
+            sh = pd.concat([near, target])
+            sh = sh[~sh.index.duplicated()]
+            combos = [(s_, _leg(s_, -1)) for _, s_ in sh.iterrows()]
+        for s_, sleg in combos:
+            legs = [L] + ([sleg[0]] if s_ is not None else [])
+            cost = costL + (sleg[1] if s_ is not None else 0.0)
+            if s_ is not None:                                     # one combo order, not two separate fills
+                cost = _combo(r["mid"] - s_["mid"], cost, 2)
+            width = abs(s_["strike"] - r["strike"]) if s_ is not None else np.nan
+            if cost <= 0.02 or (s_ is not None and cost >= width):
+                continue                                           # bad/stale quotes
+            e = evaluate_position(S, legs, r["T"], sig_fc, mu, cost)
+            e0 = evaluate_position(S, legs, r["T"], sig_fc, mu0, cost)
+            n = len(legs)
+            g = {k: r[k] - (s_[k] if s_ is not None else 0.0) for k in ("delta", "gamma", "theta", "vega")}
+            evs.append({**e, **g, "ev_no_edge": e0["ev"], "entry_cost": cost, "structure": "spread" if n > 1 else "single",
+                        "contractSymbol": r["contractSymbol"], "expiry": r["expiry"], "dte": r["dte"], "T": r["T"],
+                        "strike": r["strike"], "bid": r["bid"], "ask": r["ask"], "quote": r["quote"], "cp": d,
+                        "spread_pct": r["spread_pct"], "volume": r["volume"], "openInterest": r["openInterest"],
+                        "iv_used": r["iv_used"], "mid": r["mid"],
+                        "short_contract": s_["contractSymbol"] if s_ is not None else None,
+                        "short_strike": s_["strike"] if s_ is not None else np.nan,
+                        "short_bid": s_["bid"] if s_ is not None else np.nan,
+                        "short_ask": s_["ask"] if s_ is not None else np.nan,
+                        "max_profit_contract": ((width - cost) * 100 - 2 * n * COMMISSION) if s_ is not None else np.nan,
+                        "breakeven": r["strike"] + d * cost})
+    if not evs:
+        rows.append({**base, "signal": "CALL" if d == 1 else "PUT",
+                     "reason": "no spread passed the filters (short leg liquidity/quotes)"}); continue
+    c = pd.DataFrame(evs)
     risk_budget = ACCOUNT_SIZE * MAX_RISK_PCT / 100
     c["max_loss_contract"] = c["max_loss"] * 100
     c["ev_contract"] = c["ev"] * 100
@@ -729,7 +864,14 @@ for t in TICKER_LIST:
                               / c["max_loss_contract"]).astype(int)
     c["ticker"] = t
     all_candidates.append(c)
-    best = c.sort_values("ev_pct", ascending=False).iloc[0]
+    affordable = c[(c["contracts"] >= 1) & (c["ev"] > 0)]       # prefer contracts that fit your risk budget
+    positive = c[c["ev"] > 0]
+    if len(affordable):
+        best = affordable.sort_values("ev_pct", ascending=False).iloc[0]
+    elif len(positive):                                         # nothing fits: show the cheapest positive-EV one
+        best = positive.sort_values("max_loss").iloc[0]
+    else:
+        best = c.sort_values("ev_pct", ascending=False).iloc[0]
     note = ""
     vol_ratio = sig_fc / best["iv_used"]
     if best["ev"] > 0 and best["ev_no_edge"] > 0:
@@ -739,9 +881,13 @@ for t in TICKER_LIST:
     if best["ev"] <= 0:
         note += "best contract still has negative model EV, so skip"
     elif best["contracts"] == 0:
-        note += (f"premium ${best['max_loss_contract']:,.0f} > risk budget ${risk_budget:,.0f}"
+        note += (f"cost ${best['max_loss_contract']:,.0f} > risk budget ${risk_budget:,.0f}"
                 if best["max_loss_contract"] > risk_budget else "Kelly size too small for 1 contract")
     rows.append({**base, "signal": "CALL" if d == 1 else "PUT", "reason": note,
+                 "structure": best["structure"], "short_contract": best["short_contract"],
+                 "short_strike": best["short_strike"], "short_bid": best["short_bid"], "short_ask": best["short_ask"],
+                 "net_cost": best["entry_cost"], "max_profit_per_contract": best["max_profit_contract"],
+                 "breakeven": best["breakeven"],
                  "contract": best["contractSymbol"], "expiry": best["expiry"], "dte": best["dte"],
                  "strike": best["strike"], "bid": best["bid"], "ask": best["ask"], "quote": best["quote"],
                  "iv": best["iv_used"], "delta": best["delta"], "gamma": best["gamma"],
@@ -814,7 +960,8 @@ cands = []
 if all_candidates:
     cc = pd.concat(all_candidates)
     cc = cc.sort_values("ev_pct", ascending=False).groupby("ticker").head(8)
-    cands = _records(cc, ["ticker", "contractSymbol", "cp", "expiry", "dte", "strike", "bid", "ask", "quote",
+    cands = _records(cc, ["ticker", "structure", "contractSymbol", "short_contract", "short_strike", "max_profit_contract",
+                          "breakeven", "entry_cost", "cp", "expiry", "dte", "strike", "bid", "ask", "quote",
                           "spread_pct", "volume", "openInterest", "iv_used", "delta", "theta", "vega",
                           "ev_contract", "ev_no_edge", "max_loss_contract", "ev_pct", "pop", "contracts"])
 
@@ -828,9 +975,9 @@ out = {
         "iv_source": {t: f.attrs["iv_source"] for t, f in feats.items()},
         "settings": {k: globals()[k] for k in [
             "ACCOUNT_SIZE", "MAX_RISK_PCT", "KELLY_FRACTION", "HOLD_MIN_DAYS", "HOLD_MAX_DAYS", "DTE_MIN",
-            "DTE_MAX", "TARGET_DTE", "TARGET_DELTA", "STOP_LOSS_PCT", "TAKE_PROFIT_PCT", "ADX_TREND",
+            "DTE_MAX", "TARGET_DTE", "TARGET_DELTA", "STRATEGY", "SHORT_DELTA", "STOP_LOSS_PCT", "TAKE_PROFIT_PCT", "ADX_TREND",
             "R2_TREND", "IV_RANK_MAX", "DRIFT_SHRINK", "BT_SPREAD_PCT", "COMMISSION", "WF_TRAIN_YEARS",
-            "WF_TEST_YEARS"]},
+            "WF_TEST_YEARS", "COMBO_FILL", "BT_TRADE_ALL_SIGNALS"]},
     },
     "signals": _records(signals),
     "candidates": cands,
@@ -841,7 +988,7 @@ out = {
         "placebo": {"strategy_mean": trades_df["ret"].mean() if len(trades_df) else None,
                     "placebo_means": [p for p in placebo_means if np.isfinite(p)]},
         "equity": eq,
-        "trades": _records(trades_df, ["ticker", "dir", "signal_date", "entry_date", "exit_date", "K", "S_entry",
+        "trades": _records(trades_df, ["ticker", "dir", "structure", "signal_date", "entry_date", "exit_date", "K", "K2", "S_entry",
                                        "entry_cost", "exit_value", "ret", "pnl_per_contract", "days", "reason",
                                        "score"]),
     },
@@ -859,7 +1006,8 @@ except Exception:
 history = [h for h in history if h.get("date") != out["meta"]["data_through"]]
 history.append({"date": out["meta"]["data_through"], "generated_utc": out["meta"]["generated_utc"],
                 "demo": out["meta"]["demo"],
-                "signals": [{k: r.get(k) for k in ("ticker", "signal", "contract", "spot", "score", "strike",
+                "signals": [{k: r.get(k) for k in ("ticker", "signal", "structure", "contract", "short_strike", "net_cost",
+                                                    "spot", "score", "strike",
                                                     "expiry", "ask", "ev_per_contract", "prob_profit",
                                                     "contracts", "reason")} for r in out["signals"]]})
 _atomic_write(hist_path, history[-int(HISTORY_RUNS):])

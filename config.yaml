@@ -10,20 +10,24 @@ end_date: ""                # blank = today
 
 # ---------------- Account & risk ----------------
 account_size: 300
-max_risk_pct: 17          # max loss per trade, % of account
-max_portfolio_risk_pct: 10.35
+max_risk_pct: 17.0          # max loss per trade, % of account
+max_portfolio_risk_pct: 35.0
 kelly_fraction: 0.25        # fraction of full Kelly
 allow_fractional_contracts: true   # backtest only; live sizing is whole contracts
 
 # ---------------- Holding period & contract choice ----------------
 hold_min_days: 5            # trading days
-hold_max_days: 20           # trading days (time stop + EV horizon)
-dte_min: 30                 # calendar days to expiry
-dte_max: 60
-target_dte: 45
+hold_max_days: 15           # trading days (time stop + EV horizon)
+dte_min: 21                 # calendar days to expiry (spreads pay off near expiry, so shorter)
+dte_max: 45
+target_dte: 30
 target_delta: 0.45
 delta_min: 0.30
 delta_max: 0.60
+strategy: spread            # "spread" = debit spread (buy target_delta, sell short_delta); "single" = just buy
+short_delta: 0.20           # sold leg of the spread (further out of the money)
+short_delta_min: 0.10
+short_delta_max: 0.30
 stop_loss_pct: 50
 take_profit_pct: 100
 
@@ -41,7 +45,9 @@ risk_free: 0.04
 commission: 0.65            # $ per contract per side
 bt_spread_pct: 4.0          # assumed full bid-ask spread in backtest, % of mid
 min_spread: 0.05
+bt_max_spread: 0.15         # cap on modeled bid-ask per option leg, $ (backtest only)
 slippage_pct: 1.0
+combo_fill: 0.5             # spreads fill as one order: 0 = at mid, 1 = full bid-ask on both legs
 
 # ---------------- Live liquidity filters ----------------
 min_open_interest: 100
@@ -56,6 +62,7 @@ wf_train_years: 3
 wf_test_years: 1
 min_train_trades: 15
 n_placebo: 20
+bt_trade_all_signals: false # true = backtest every trend signal, ignoring the EV filter (tests the raw signal)
 
 # ---------------- Website ----------------
 chart_years: 3              # years of price history shown on charts
