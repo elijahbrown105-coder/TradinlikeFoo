@@ -4,7 +4,7 @@
 # ============================================================================
 
 # ---------------- Universe & data ----------------
-tickers: [SPY, QQQ, AAPL, NVDA, TSLA]
+tickers: [SPY, QQQ, AAPL, NVDA, TSLA, SLV, TLT, SOFI, IBIT, IWM]
 start_date: "2012-01-01"
 end_date: ""                # blank = today
 
