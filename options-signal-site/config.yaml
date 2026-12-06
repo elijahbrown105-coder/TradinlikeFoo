@@ -1,0 +1,62 @@
+# ============================================================================
+# Options Signal Generator settings. Edit, commit, and the next run uses them.
+# Same meaning as the Colab notebook's settings form.
+# ============================================================================
+
+# ---------------- Universe & data ----------------
+tickers: [SPY, QQQ, AAPL, NVDA, TSLA]
+start_date: "2012-01-01"
+end_date: ""                # blank = today
+
+# ---------------- Account & risk ----------------
+account_size: 5000
+max_risk_pct: 2.0           # max loss per trade, % of account
+max_portfolio_risk_pct: 10.0
+kelly_fraction: 0.25        # fraction of full Kelly
+allow_fractional_contracts: true   # backtest only; live sizing is whole contracts
+
+# ---------------- Holding period & contract choice ----------------
+hold_min_days: 5            # trading days
+hold_max_days: 20           # trading days (time stop + EV horizon)
+dte_min: 30                 # calendar days to expiry
+dte_max: 60
+target_dte: 45
+target_delta: 0.45
+delta_min: 0.30
+delta_max: 0.60
+stop_loss_pct: 50
+take_profit_pct: 100
+
+# ---------------- Signal ----------------
+adx_trend: 20
+r2_trend: 0.30
+reg_window: 50
+iv_rank_max: 70
+score_thresholds: [0.5, 1.0, 1.5]
+drift_shrink: 0.5
+avoid_calls_in_backwardation: true
+
+# ---------------- Costs ----------------
+risk_free: 0.04
+commission: 0.65            # $ per contract per side
+bt_spread_pct: 4.0          # assumed full bid-ask spread in backtest, % of mid
+min_spread: 0.05
+slippage_pct: 1.0
+
+# ---------------- Live liquidity filters ----------------
+min_open_interest: 100
+min_volume: 10
+max_spread_pct: 10.0
+allow_stale_quotes: false
+unusual_vol_oi: 2.0
+unusual_min_volume: 500
+
+# ---------------- Walk-forward ----------------
+wf_train_years: 3
+wf_test_years: 1
+min_train_trades: 15
+n_placebo: 20
+
+# ---------------- Website ----------------
+chart_years: 3              # years of price history shown on charts
+history_runs: 120           # daily snapshots kept in history.json
