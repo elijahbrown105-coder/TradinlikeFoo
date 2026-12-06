@@ -111,6 +111,7 @@
         <li><b>Regime filter:</b> trade only when ADX and R² both say the market is trending.</li>
         <li><b>Vol filter:</b> skip when IV rank (proxy) is above the max, so you aren't buying expensive options. Calls are skipped when VIX futures are inverted.</li>
         <li><b>EV model:</b> price at exit is lognormal, using a realized-vol forecast and a drift tilt measured from history and shrunk. Entry at the ask, exit at the bid, commissions included.</li>
+        <li><b>Structure:</b> by default a <b>debit spread</b>. Buy the call/put near the target delta and sell a further-out one on the same expiry, narrowed until one spread fits your risk limit. Max loss is the net cost, and profit is capped at the strike width minus the cost.</li>
         <li><b>Sizing:</b> fractional Kelly, capped by the per-trade risk limit, in whole contracts.</li>
       </ol>
       <h2>Limitations, honestly</h2>

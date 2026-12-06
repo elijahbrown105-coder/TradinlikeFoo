@@ -96,7 +96,7 @@ function renderSignals() {
   const trades = S.filter(isTrade), act = S.filter(actionable);
   const flagsN = (bt.flags || []).filter((f) => !f.startsWith("Options were priced")).length;
   $("kpis").innerHTML = [
-    ["Actionable today", act.length, "positive EV and at least 1 affordable contract"],
+    ["Actionable today", act.length, `positive EV and fits your $${fmt.int(DATA.meta.settings.ACCOUNT_SIZE * DATA.meta.settings.MAX_RISK_PCT / 100)} risk limit`],
     ["Directional signals", trades.length, `${trades.filter((s) => s.signal === "CALL").length} call · ${trades.filter((s) => s.signal === "PUT").length} put · ${S.length} tickers scanned`],
     ["Backtest OOS trades", fmt.int(st.trades), st.win_rate != null ? `win rate ${fmt.pct(st.win_rate)}` : "no trades"],
     ["Backtest trading P&L", fmt.usdS(st["P&L_from_trading_$"]), "beyond what cash earned"],
@@ -110,17 +110,27 @@ function renderSignals() {
       const go = actionable(s);
       const verdict = go ? `<span class="verdict go">✓ Fits your rules</span>`
         : `<span class="verdict no">✕ Not actionable</span>`;
-      const ct = s.contract ? `<div class="contract"><b class="mono">${esc(s.contract)}</b> · ${s.cp === -1 || s.signal === "PUT" ? "put" : "call"} $${fmt.num(s.strike, s.strike % 1 ? 1 : 0)} · exp ${esc(s.expiry)} (${fmt.int(s.dte)}d) · bid/ask ${fmt.num(s.bid)}/${fmt.num(s.ask)}${s.quote === "stale" ? " (stale)" : ""}</div>` : "";
-      const metrics = s.contract ? `<div class="metrics">
-          <div class="metric"><div class="l">EV / contract</div><div class="v ${signCls(s.ev_per_contract)}">${fmt.usdS(s.ev_per_contract)}</div><div class="s">no-edge ${fmt.usdS(s.ev_no_edge_per_contract)}</div></div>
-          <div class="metric"><div class="l">Max loss</div><div class="v">${fmt.usd(s.max_loss_per_contract)}</div><div class="s">per contract</div></div>
-          <div class="metric"><div class="l">Prob. profit</div><div class="v">${fmt.pct(s.prob_profit)}</div><div class="s">model</div></div>
-          <div class="metric"><div class="l">Contracts</div><div class="v">${fmt.int(s.contracts)}</div><div class="s">Kelly f ${fmt.num(s.kelly_f, 2)}</div></div>
-          <div class="metric"><div class="l">Delta</div><div class="v">${fmt.num(s.delta, 2)}</div></div>
-          <div class="metric"><div class="l">Theta / day</div><div class="v">${fmt.usd(s.theta * 100, 0)}</div></div>
-          <div class="metric"><div class="l">Vega / vol pt</div><div class="v">${fmt.usd(s.vega * 100, 0)}</div></div>
-          <div class="metric"><div class="l">IV · fcst vol</div><div class="v">${fmt.vol(s.iv)}</div><div class="s">${fmt.vol(s.fc_vol)}</div></div>
-        </div>` : "";
+      const side = s.signal === "PUT" ? "put" : "call";
+      const k = (x) => "$" + fmt.num(x, x % 1 ? 1 : 0);
+      const isSpread = s.structure === "spread" && isNum(s.short_strike);
+      const stale = s.quote === "stale" ? " (stale quotes)" : "";
+      const ct = !s.contract ? "" : isSpread
+        ? `<div class="contract"><b>Buy ${k(s.strike)} / Sell ${k(s.short_strike)} ${side} spread</b> · exp ${esc(s.expiry)} (${fmt.int(s.dte)}d) · net cost ${fmt.usd(s.net_cost * 100)}${stale}<br>
+             <span class="mono">buy ${esc(s.contract)} @ ask ${fmt.num(s.ask)} · sell ${esc(s.short_contract)} @ bid ${fmt.num(s.short_bid)}</span></div>`
+        : `<div class="contract"><b class="mono">${esc(s.contract)}</b> · ${side} ${k(s.strike)} · exp ${esc(s.expiry)} (${fmt.int(s.dte)}d) · bid/ask ${fmt.num(s.bid)}/${fmt.num(s.ask)}${stale}</div>`;
+      const unit = isSpread ? "spread" : "contract";
+      const m = (l, v, sub = "", cls = "") => `<div class="metric"><div class="l">${l}</div><div class="v ${cls}">${v}</div><div class="s">${sub}</div></div>`;
+      const cells = [
+        m(`EV / ${unit}`, fmt.usdS(s.ev_per_contract), `no-edge ${fmt.usdS(s.ev_no_edge_per_contract)}`, signCls(s.ev_per_contract)),
+        m("Max loss", fmt.usd(s.max_loss_per_contract), `per ${unit}`),
+        isSpread ? m("Max profit", fmt.usd(s.max_profit_per_contract), "if past short strike") : m("Prob. profit", fmt.pct(s.prob_profit), "model"),
+        m(isSpread ? "Spreads" : "Contracts", fmt.int(s.contracts), `Kelly f ${fmt.num(s.kelly_f, 2)}`),
+        isSpread ? m("Prob. profit", fmt.pct(s.prob_profit), "model") : m("Delta", fmt.num(s.delta, 2)),
+        isSpread ? m("Breakeven", k(s.breakeven), "at expiry") : m("Theta / day", fmt.usd(s.theta * 100, 0)),
+        isSpread ? m("Net delta", fmt.num(s.delta, 2), `theta ${fmt.usd(s.theta * 100, 0)}/day`) : m("Vega / vol pt", fmt.usd(s.vega * 100, 0)),
+        m("IV · fcst vol", fmt.vol(s.iv), fmt.vol(s.fc_vol)),
+      ];
+      const metrics = s.contract ? `<div class="metrics">${cells.join("")}</div>` : "";
       return `<div class="card">
         <div class="card-head"><span class="rank">#${i + 1}</span><span class="tk">${esc(s.ticker)}</span>${chip(s.signal)}${verdict}</div>
         <div class="contract">Spot ${fmt.usd(s.spot, 2)} · score ${scoreBar(s.score)} · ${esc(s.regime)}</div>
@@ -187,7 +197,7 @@ function renderCharts() {
     return { x: s.map((x) => x.entry_date), y: s.map((x) => x.S_entry), mode: "markers", type: "scatter",
       name: dir === 1 ? "Call entry" : "Put entry",
       marker: { symbol: sym, size: 11, color, line: { width: 2, color: css("--surface-1") } },
-      customdata: s.map((x) => [x.K, x.ret * 100, x.reason, x.exit_date, x.days]),
+      customdata: s.map((x) => [x.K + (x.K2 != null ? "/" + x.K2 : ""), x.ret * 100, x.reason, x.exit_date, x.days]),
       hovertemplate: `${dir === 1 ? "Call" : "Put"} K=%{customdata[0]} → %{customdata[1]:+.0f}% (%{customdata[2]}, exit %{customdata[3]}, %{customdata[4]}d)<extra></extra>` };
   };
   Plotly.react("priceChart", [
@@ -296,7 +306,8 @@ function renderBacktest() {
     renderTable($("tradesTable"), [
       { key: "entry_date", label: "Entry", left: true }, { key: "ticker", label: "Ticker", left: true },
       { key: "dir", label: "Type", left: true, fmt: (v) => chip(v === 1 ? "CALL" : "PUT") },
-      { key: "K", label: "Strike", fmt: (v) => fmt.num(v, 1) }, { key: "S_entry", label: "Spot", fmt: (v) => fmt.num(v) },
+      { key: "K", label: "Strike(s)", fmt: (v, r) => fmt.num(v, 1) + (isNum(r.K2) ? " / " + fmt.num(r.K2, 1) : "") },
+      { key: "S_entry", label: "Spot", fmt: (v) => fmt.num(v) },
       { key: "entry_cost", label: "Paid", fmt: (v) => fmt.num(v) }, { key: "exit_value", label: "Sold", fmt: (v) => fmt.num(v) },
       { key: "ret", label: "Return", fmt: fmt.pctS, cls: (r) => signCls(r.ret) },
       { key: "pnl_per_contract", label: "P&L / contract", fmt: (v) => fmt.usdS(v), cls: (r) => signCls(r.pnl_per_contract) },
@@ -314,7 +325,9 @@ function renderHistory() {
     { key: "date", label: "Date", left: true, fmt: (v, r) => esc(v) + (r.demo ? ' <span class="muted small">(demo)</span>' : "") },
     { key: "ticker", label: "Ticker", left: true, fmt: (v) => `<b>${esc(v)}</b>` },
     { key: "signal", label: "Signal", left: true, fmt: chip },
-    { key: "contract", label: "Contract", left: true, fmt: (v) => `<span class="mono">${esc(v || "–")}</span>` },
+    { key: "contract", label: "Contract", left: true, fmt: (v, r) => `<span class="mono">${esc(v || "–")}</span>` +
+        (isNum(r.short_strike) ? ` <span class="muted small">/ sell ${fmt.num(r.short_strike, 1)}</span>` : "") },
+    { key: "net_cost", label: "Cost", fmt: (v) => isNum(v) ? fmt.usd(v * 100) : "–" },
     { key: "spot", label: "Spot", fmt: (v) => fmt.num(v) }, { key: "score", label: "Score", fmt: (v) => fmt.num(v, 2) },
     { key: "ask", label: "Ask", fmt: (v) => fmt.num(v) },
     { key: "ev_per_contract", label: "EV / contract", fmt: (v) => fmt.usdS(v), cls: (r) => signCls(r.ev_per_contract) },
